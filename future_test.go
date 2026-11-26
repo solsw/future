@@ -3,9 +3,9 @@ package future
 import (
 	"context"
 	"reflect"
-	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -157,63 +157,82 @@ func TestFuture_Result_Concurrent(t *testing.T) {
 	}
 }
 
-func TestFuture_Depleted_1(t *testing.T) {
-	promise := func(_ context.Context) (string, error) {
-		time.Sleep(100 * time.Millisecond)
-		return "", nil
-	}
-	future := New(context.Background(), promise, 0, false)
-	tests := []struct {
-		name string
-		f    *Future[string]
-		want bool
-	}{
-		// promise has not returned yet
-		{name: "first Depleted() call", f: future, want: false},
-		// promise has already returned
-		{name: "second Depleted() call", f: future, want: true},
-	}
-	for _, tt := range tests {
-		if !strings.HasPrefix(tt.name, "first") {
-			_, _ = tt.f.Result()
-		}
-		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.f.Depleted(); got != tt.want {
-				t.Errorf("Future.Depleted() = %v, want %v", got, tt.want)
+func TestFuture_Result_AlreadyCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, timeout := range []time.Duration{time.Hour, time.Nanosecond} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			for range 32 {
+				called := make(chan struct{})
+				f := New(ctx, func(context.Context) (int, error) {
+					close(called)
+					return 42, nil
+				}, timeout, true)
+				if got, err := f.Result(); got != 0 || err != context.Canceled {
+					t.Fatalf("Result() = (%d, %v), want (0, context.Canceled)", got, err)
+				}
+				<-called
 			}
 		})
 	}
 }
 
-func TestFuture_Depleted_2(t *testing.T) {
-	promise := func(_ context.Context) (string, error) {
-		time.Sleep(500 * time.Millisecond)
-		return "", nil
+func TestFuture_Result_RepeatsLazyPanic(t *testing.T) {
+	calls := 0
+	f := New(context.Background(), func(context.Context) (int, error) {
+		calls++
+		panic("promise failed")
+	}, 0, true)
+	for i := range 2 {
+		func() {
+			defer func() {
+				if got := recover(); got != "promise failed" {
+					t.Errorf("call %d recovered %v, want promise failed", i+1, got)
+				}
+			}()
+			f.Result()
+		}()
 	}
-	future := New(context.Background(), promise, 300*time.Millisecond, false)
-	tests := []struct {
-		name string
-		f    *Future[string]
-		want bool
-	}{
-		// future's timeout (300 ms) has not elapsed yet
-		{name: "first Depleted() call", f: future, want: false},
-		{name: "second Depleted() call", f: future, want: false},
-		// future's timeout (300 ms) has already elapsed
-		{name: "third Depleted() call", f: future, want: true},
-		{name: "fourth Depleted() call", f: future, want: true},
+	if calls != 1 {
+		t.Errorf("promise called %d times, want 1", calls)
 	}
-	for _, tt := range tests {
-		switch {
-		case strings.HasPrefix(tt.name, "second"):
-			time.Sleep(200 * time.Millisecond)
-		case strings.HasPrefix(tt.name, "third"):
-			_, _ = tt.f.Result()
+}
+
+func TestFuture_Depleted(t *testing.T) {
+	release := make(chan struct{})
+	f := New(context.Background(), func(context.Context) (int, error) {
+		<-release
+		return 42, nil
+	}, 0, false)
+	if f.Depleted() {
+		t.Error("Depleted() was true before the promise could return")
+	}
+	close(release)
+	f.Result()
+	if !f.Depleted() {
+		t.Error("Depleted() was false after Result returned")
+	}
+}
+
+func TestFuture_DepletedAtTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Second
+		f := New(context.Background(), func(ctx context.Context) (int, error) {
+			<-ctx.Done()
+			return 42, nil
+		}, timeout, false)
+		synctest.Wait()
+		time.Sleep(timeout - time.Nanosecond)
+		if f.Depleted() {
+			t.Error("Depleted() was true before the timeout")
 		}
-		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.f.Depleted(); got != tt.want {
-				t.Errorf("Future.Depleted() = %v, want %v", got, tt.want)
-			}
-		})
-	}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if !f.Depleted() {
+			t.Error("Depleted() was false after the timeout")
+		}
+		if got, err := f.Result(); got != 0 || err != ErrPromiseTimeout {
+			t.Errorf("Result() = (%d, %v), want (0, ErrPromiseTimeout)", got, err)
+		}
+	})
 }

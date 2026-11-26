@@ -1,4 +1,5 @@
 # Package future
+
 [![Go Reference](https://pkg.go.dev/badge/github.com/solsw/future.svg)](https://pkg.go.dev/github.com/solsw/future/v2)
 [![GitHub](https://img.shields.io/badge/github--green?logo=github)](https://github.com/solsw/future)
 
@@ -6,9 +7,8 @@ Package **future** contains a generic implementation of
 [explicit](https://en.wikipedia.org/wiki/Futures_and_promises#Implicit_vs._explicit)
 [future](https://en.wikipedia.org/wiki/Futures_and_promises).
 
-A `Future[Result]` represents a value (or an error) that will become available
-sometime in the future. The value is produced by a *promise* — a function
-`func(context.Context) (Result, error)` — that is called **exactly once**.
+A `Future[Result]` runs a function (the *promise*) once when evaluation starts.
+Any number of goroutines can call `Result()` to share its value and error.
 
 Inspired by *Cloud Native Go* by Matthew A. Titmus.
 
@@ -35,18 +35,14 @@ func New[Result any](
 ) *Future[Result]
 ```
 
-Creates a new `Future`:
+`lazy` controls when evaluation starts. A positive `timeout` limits how long
+the future waits, starting when evaluation begins.
 
-- **ctx** — initial context (is passed to `promise` as is if `timeout` is not provided);
-- **promise** — produces the Future's result. `promise` is called exactly once.
-  `promise` must respect cancelling of the context it receives, otherwise
-  the goroutine running it may leak;
-- **timeout** — timeout to wait for `promise` to complete (pass zero if timeout is not needed).
-  If `timeout` is provided, a new context (that is canceled when `timeout` elapses)
-  is derived from `ctx` and passed to `promise`. If `promise` does not complete before
-  `timeout` elapses, its result is discarded and `ErrPromiseTimeout` is returned;
-- **lazy** — if `true`, `promise` is called synchronously by the first `Result()` call;
-  otherwise `promise` starts asynchronously (in its own goroutine) immediately.
+| Mode | When evaluation starts | Where `promise` runs |
+| --- | --- | --- |
+| Eager (`lazy == false`) | At construction | In a background goroutine |
+| Lazy, `timeout <= 0` | On the first `Result()` call | In that caller's goroutine |
+| Lazy, `timeout > 0` | On the first `Result()` call | In a background goroutine |
 
 ### Result
 
@@ -54,10 +50,12 @@ Creates a new `Future`:
 func (f *Future[Result]) Result() (Result, error)
 ```
 
-Returns the Future's result or/and error. If the result is not obtained yet,
-`Result` blocks until the Future runs to depletion. `Result` is threadsafe —
-it may be called any number of times from any number of goroutines;
-every call returns the same result.
+`Result()` waits for the outcome. Concurrent and subsequent calls receive
+the same stored value and error.
+
+If a lazy promise runs in the caller's goroutine and panics, every call to
+`Result` panics with the same value. A panic that escapes a background promise
+terminates the program under Go's usual panic rules.
 
 ### Depleted
 
@@ -65,8 +63,10 @@ every call returns the same result.
 func (f *Future[Result]) Depleted() bool
 ```
 
-Reports whether the Future already has a result or/and an error
-(i.e. whether `Result` would return without blocking).
+`Depleted()` reports whether the future has finished. It becomes true when
+the future accepts a result, cancellation, or timeout, or when a lazy promise
+panics in the caller's goroutine. Before the first `Result()` call on a lazy
+future, `Depleted()` returns false and leaves the promise unstarted.
 
 ### ErrPromiseTimeout
 
@@ -74,14 +74,13 @@ Reports whether the Future already has a result or/and an error
 var ErrPromiseTimeout = errors.New("promise timeout")
 ```
 
-Returned by `Result` if `promise` does not complete before `timeout` elapses.
+`Result()` returns this sentinel when the future's own timeout wins.
 
 ## Usage
 
 ### Eager evaluation
 
-The promise starts immediately in a background goroutine;
-`Result` waits for it to finish.
+Use eager evaluation to overlap a computation with other work.
 
 ```go
 package main
@@ -113,8 +112,8 @@ func main() {
 
 ### Lazy evaluation
 
-The promise is not started until `Result` is called for the first time;
-that call runs the promise synchronously.
+The first `Result` call starts the promise. This example uses a zero timeout,
+so the promise runs in the calling goroutine.
 
 ```go
 f := future.New(ctx, promise, 0, true) // nothing happens yet
@@ -142,32 +141,29 @@ _, err := f.Result()
 fmt.Println(errors.Is(err, future.ErrPromiseTimeout)) // true
 ```
 
-### Polling with Depleted
+### Checking readiness with Depleted
 
 ```go
-f := future.New(ctx, promise, 0, false)
-for !f.Depleted() {
-    // the result is not ready yet, do something else
+if f.Depleted() {
+    value, err := f.Result()
+    fmt.Println(value, err)
 }
-r, err := f.Result() // returns immediately
 ```
 
 ## Cancellation and timeout semantics
 
-Which error `Result` returns depends on what happens first:
+With `timeout <= 0`, the promise receives the original `ctx`. The promise
+decides how to handle cancellation, and the future waits for it to finish.
 
-| What happens first                          | `Result` returns                                  |
-|---------------------------------------------|---------------------------------------------------|
-| `promise` completes                         | whatever `promise` returned                       |
-| the Future's `timeout` elapses              | zero `Result` value and `ErrPromiseTimeout`       |
-| the initial `ctx` is canceled or deadlined  | zero `Result` value and `ctx.Err()`               |
+With `timeout > 0`, the promise receives a child context. The future checks
+the parent context immediately before storing the outcome.
 
-Notes:
+| Condition at that check | What `Result()` returns |
+| --- | --- |
+| The parent has been canceled or its deadline has expired | The zero value of the result type and `ctx.Err()` |
+| The parent is active and the future selected the promise's result | The value and error returned by the promise |
+| The parent is active and the future selected its timeout | The zero value of the result type and `ErrPromiseTimeout` |
 
-- If `timeout` is zero (not provided), the Future does not watch `ctx` itself —
-  `ctx` is passed to `promise` as is, and the outcome is entirely up to
-  how `promise` handles it.
-- The promise should always honor cancelling of the context it receives.
-  When the Future gives up (timeout or canceled context), the context passed
-  to the promise is canceled, but the promise's goroutine keeps running
-  until the promise itself returns.
+If the promise result and timeout are both ready, either can be selected.
+The future cancels the child context when it finishes. A promise that is still
+running should observe `ctx.Done()` and return to release its goroutine.
